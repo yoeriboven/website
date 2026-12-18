@@ -22,6 +22,27 @@ Hooked up to Oh Dear, I get pinged whenever a check fails.
 
 That's the trigger we'll use to open the PR.
 
+### Installing the check
+The security advisories check lives in its own package, so pull it in first:
+
+```bash
+composer require spatie/security-advisories-health-check
+```
+
+Then register it in a service provider:
+
+```php
+use Spatie\Health\Facades\Health;
+use Spatie\SecurityAdvisoriesHealthCheck\SecurityAdvisoriesCheck;
+
+Health::checks([
+    SecurityAdvisoriesCheck::new()
+        ->additionalAdvisoryFieldInMeta('advisoryId'),
+]);
+```
+
+To keep stored results small, the check only puts a handful of fields from each advisory in the result's meta, and `advisoryId` isn't one of them. We need it later to build the cache key, so we add it ourselves with `additionalAdvisoryFieldInMeta()`.
+
 ### Not using Laravel?
 Take a look at the [security advisories health check](https://github.com/spatie/security-advisories-health-check/) and port the idea to plain PHP. There are a bunch of ways to fetch the data, so let your AI agent of choice help you out.
 
