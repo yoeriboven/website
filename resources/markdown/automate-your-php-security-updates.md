@@ -88,7 +88,7 @@ Event::listen(CheckEndedEvent::class, function (CheckEndedEvent $event) {
         ->post('https://api.github.com/repos/[repo_owner]/[repo_name]/dispatches', [
             'event_type' => 'composer-security-advisories-failed',
             'client_payload' => [
-    'packages' => $affectedPackages,
+                'packages' => $affectedPackages,
             ],
         ]);
 
@@ -112,6 +112,7 @@ Create a new `.yml` file under `.github/workflows/` and paste the following:
 name: Composer Security Patch
 
 on:
+  workflow_dispatch:
   repository_dispatch:
     types: [composer-security-advisories-failed]
 
@@ -134,7 +135,7 @@ jobs:
       - name: Setup PHP
         uses: shivammathur/setup-php@v2
         with:
-          php-version: 8.4
+          php-version: 8.5
           extensions: mbstring, zip
           coverage: none
 
@@ -142,15 +143,63 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Capture advisory details (CVE/link/severity) before the update patches them away.
+          # `composer audit` exits non-zero when advisories exist, so guard with `|| true`.
+          composer audit --locked --format=json --no-interaction > /tmp/audit.json || true
+
+          # The payload only lists packages installed in production, so dev-only packages
+          # are missing from it. The audit reads the whole lock file, so merge its packages in.
+          PACKAGES=$({ tr ' ' '\n' <<< "$PACKAGES"; jq -r '.advisories | keys[]' /tmp/audit.json; } | sed '/^$/d' | sort -u | xargs)
+
           if [[ -z "$PACKAGES" ]]; then
-            echo "No packages in payload — nothing to patch."
+            echo "No packages in payload or audit — nothing to patch."
             exit 0
           fi
+
+          echo "PACKAGES=$PACKAGES" >> "$GITHUB_ENV"
+          echo "PACKAGES_LIST=${PACKAGES// /, }" >> "$GITHUB_ENV"
 
           declare -A OLD_VERSIONS
           for pkg in $PACKAGES; do
             OLD_VERSIONS[$pkg]=$(jq -r --arg p "$pkg" '(.packages + .["packages-dev"])[] | select(.name == $p) | .version' composer.lock)
           done
+
+          {
+            echo "## Advisories"
+            echo
+            jq -r '
+              .advisories | to_entries[]
+              | .key as $pkg
+              | .value[]
+              | "### `\($pkg)`\n\n"
+                + "- **\(.title)**\n"
+                + "- Severity: `\(.severity)`\n"
+                + "- Affected: `\(.affectedVersions)`\n"
+                + (if .cve then "- CVE: [\(.cve)](https://www.cve.org/CVERecord?id=\(.cve))\n" else "" end)
+                + "- Advisory: \(.link)\n"
+            ' /tmp/audit.json
+          } > /tmp/advisories.md
+
+          # Capture which dependency pulls each vulnerable package in (tree, so transitive deps show up).
+          {
+            echo "## Pulled in by"
+            echo
+            for pkg in $PACKAGES; do
+              echo "<details><summary><code>$pkg</code></summary>"
+              echo
+              echo '```'
+              composer depends --locked --tree "$pkg" --no-interaction > /tmp/tree.txt 2>/dev/null || true
+              head -n 40 /tmp/tree.txt
+              lines=$(wc -l < /tmp/tree.txt)
+              if (( lines > 40 )); then
+                echo "… truncated, $(( lines - 40 )) more lines — see the workflow logs for the full tree."
+              fi
+              echo '```'
+              echo
+              echo "</details>"
+              echo
+            done
+          } > /tmp/dep-tree.md
 
           composer update $PACKAGES --with-all-dependencies --no-interaction --prefer-dist --no-progress --no-scripts
 
@@ -181,25 +230,39 @@ jobs:
           git commit -m "chore(security): patch $PACKAGES_LIST"
           git push -u origin "$BRANCH"
 
-          TABLE=$(cat /tmp/version-table.md)
-          BODY="This PR was opened automatically after a Composer security advisory was detected.
+          # Build the body in a file: a dependency tree easily exceeds the 128 KiB
+          # single-argument limit of execve, which makes `--body` fail with E2BIG.
+          {
+            echo "This PR was opened automatically after a Composer security advisory was detected."
+            echo
+            echo "Laravel Health periodically runs a composer audit. When it surfaces a vulnerability, the app dispatches a \`repository_dispatch\` event to GitHub, and this workflow updates the affected packages and opens this PR for review."
+            echo
+            cat /tmp/version-table.md
+            echo
+            cat /tmp/advisories.md
+            echo
+            cat /tmp/dep-tree.md
+          } > /tmp/pr-body.md
 
-          Laravel Health periodically runs a composer audit. When it surfaces a vulnerability, the app dispatches a \`repository_dispatch\` event to GitHub, and this workflow updates the affected packages and opens this PR for review.
-
-          $TABLE"
+          # GitHub rejects pull request bodies longer than 65,536 characters.
+          if (( $(wc -c < /tmp/pr-body.md) > 64000 )); then
+            head -c 64000 /tmp/pr-body.md > /tmp/pr-body-truncated.md
+            printf '\n```\n\n_Body truncated — see the workflow logs for the full output._\n' >> /tmp/pr-body-truncated.md
+            mv /tmp/pr-body-truncated.md /tmp/pr-body.md
+          fi
 
           gh pr create \
             --base main \
             --head "$BRANCH" \
             --title "Security: patch $PACKAGES_LIST" \
-            --body "$BODY"
-
+            --body-file /tmp/pr-body.md
 ```
+
 The action only updates the packages flagged as vulnerable, and it skips composer scripts. That keeps the PR small and focused on the actual fix.
 
-Before and after the update it grabs each package's version from `composer.lock` and writes a little markdown table to `/tmp/version-table.md`. That ends up in the PR body so you can see at a glance what changed.
+It runs `composer audit` first, so dev-only packages get patched too and you can also trigger the workflow by hand from the Actions tab. The PR lists the old and new versions, the advisories, and which dependency pulls each package in.
 
-The next step commits the changes to a new branch and opens the PR. You can tack on `--assignee [username]` to the `gh pr create` call if you want the PR assigned to a specific person.
+You can tack on `--assignee [username]` to the `gh pr create` call if you want the PR assigned to a specific person.
 
 ### The PR token
 By default the action doesn't have permission to open pull requests, so you'll need [a second token](https://github.com/settings/personal-access-tokens). This one needs `Contents: read and write` and `Pull requests: read and write`.
